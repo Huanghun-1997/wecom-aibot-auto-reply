@@ -29,7 +29,7 @@ class AiEngine:
         api_base: str,
         api_key: str,
         model: str,
-        system_prompt: str = "你是一个企业微信智能助手，请简洁、专业地回复用户问题。",
+        system_prompt: str = "你正在以本人身份回复客户的咨询，请简洁、专业、像真人同事一样自然地回复。",
         temperature: float = 0.7,
         max_tokens: int = 1024,
     ):

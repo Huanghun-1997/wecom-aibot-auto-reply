@@ -1,20 +1,26 @@
 """
-callback_server.py —— 企业微信「机器人身份自动回复」主程序
-==============================================================
+callback_server.py —— 企业微信「本人身份自动回复」主程序
+==========================================================
 
 功能：
     1. 接收企业微信推送的消息（回调模式）
     2. 区分「单聊」与「群聊」
     3. 交给 AI 引擎生成回复
-    4. 以【机器人身份】把回复发回给用户或群
+    4. 以【本人身份】把回复发回给客户
+
+回复策略（可配置）：
+    - 单聊：客户私聊本人 → 有问必答
+    - 群聊：默认「仅在被 @本人 时回复」，避免无差别刷屏；
+            可配置为「命中业务关键词即回复」
 
 关键区分逻辑（依据官方文档）：
     - 单聊消息：XML 中只有 FromUserName（发送者）+ ToUserName（企业 CorpID）
-                 → 回复对象 = FromUserName，有问必答
-    - 内部群聊：XML 中额外携带 <ChatId>（群唯一 ID）
-                 → 回复对象 = ChatId，仅在被 @机器人 时才回复，避免刷屏
-    - 外部客户群：XML 中携带 <ExternalChatId>（wr_ 开头）
-                 → 回复对象 = ExternalChatId，同样仅在被 @ 时回复
+                 → 回复对象 = FromUserName
+    - 内部群聊：XML 中额外携带 <ChatId>（群唯一 ID）→ 回复对象 = ChatId
+    - 外部客户群：XML 中携带 <ExternalChatId>（wr_ 开头）→ 回复对象 = ExternalChatId
+
+发送通道：
+    本人身份（message send，纯文本）。注意：仅支持纯文本，最长 2048 字符。
 
 安全提醒：
     本文件不含任何真实密钥，全部从环境变量读取。
@@ -39,8 +45,7 @@ from datetime import datetime
 from flask import Flask, request
 from Crypto.Cipher import AES
 
-# 导入机器人身份发送器与 AI 引擎
-from aibot_sender import AibotSender
+from message_sender import MessageSender
 from ai_engine import AiEngine
 
 # ============================================================
@@ -50,11 +55,19 @@ CORP_ID = os.environ.get("WECOM_CORP_ID", "")          # 企业 ID（如 wwxxxxx
 TOKEN = os.environ.get("WECOM_TOKEN", "")              # 回调 Token（与后台配置一致）
 ENCODING_AES_KEY = os.environ.get("WECOM_AES_KEY", "") # 43 位 EncodingAESKey
 
-# 机器人名称：用于判断群聊里是否 @ 了本机器人（仅被 @ 时才回复）
-BOT_NAME = os.environ.get("WECOM_BOT_NAME", "")
+# 本人姓名：用于判断群聊里是否 @ 了本人（仅被 @ 时才回复）
+MY_NAME = os.environ.get("WECOM_MY_NAME", "")
 
 # 是否开启自动回复（默认关闭，确认配置无误后再开启）
 AUTO_REPLY = os.environ.get("WECOM_AUTO_REPLY", "false").lower() in ("1", "true", "yes")
+
+# 群聊回复策略：
+#   mention  —— 仅在被 @本人 时回复（默认，避免刷屏）
+#   keyword  —— 命中业务关键词即回复（需配合 WECOM_KEYWORDS）
+GROUP_REPLY_MODE = os.environ.get("WECOM_GROUP_REPLY_MODE", "mention")
+
+# 业务关键词（GROUP_REPLY_MODE=keyword 时生效，逗号分隔）
+KEYWORDS = [k.strip() for k in os.environ.get("WECOM_KEYWORDS", "").split(",") if k.strip()]
 
 
 # ============================================================
@@ -115,10 +128,7 @@ def is_group_msg(msg_tree: ET.Element) -> bool:
 
 
 def resolve_reply_target(msg_tree: ET.Element, from_user: str) -> tuple[str, str]:
-    """
-    返回 (回复对象 chat_id, 会话类型)。
-    会话类型：single / group
-    """
+    """返回 (回复对象 chat_id, 会话类型)。会话类型：single / group。"""
     if msg_tree.find("ChatId") is not None:
         return msg_tree.find("ChatId").text, "group"
     if msg_tree.find("ExternalChatId") is not None:
@@ -126,16 +136,19 @@ def resolve_reply_target(msg_tree: ET.Element, from_user: str) -> tuple[str, str
     return from_user, "single"
 
 
-def is_mentioned(content: str) -> bool:
-    """判断群聊消息里是否 @ 了本机器人。"""
-    if not BOT_NAME:
-        return True  # 未配置机器人名称时，默认视为 @（谨慎起见可改为 False）
-    return f"@{BOT_NAME}" in content
+def should_reply_in_group(content: str) -> bool:
+    """判断群聊消息是否应该回复。"""
+    if GROUP_REPLY_MODE == "keyword":
+        return any(k in content for k in KEYWORDS)
+    # 默认 mention 模式：被 @本人 才回复
+    if MY_NAME and f"@{MY_NAME}" in content:
+        return True
+    return False
 
 
 app = Flask(__name__)
 crypt = WXBizMsgCrypt(TOKEN, ENCODING_AES_KEY, CORP_ID)
-sender = AibotSender()
+sender = MessageSender()
 engine = AiEngine(
     api_base=os.environ.get("AI_API_BASE", ""),
     api_key=os.environ.get("AI_API_KEY", ""),
@@ -172,7 +185,7 @@ def wecom_callback():
         msg_type = msg_tree.find("MsgType").text
         msg_id = msg_tree.find("MsgId").text if msg_tree.find("MsgId") is not None else ""
 
-        # 只处理文本消息（图片/语音等多媒体可按需扩展，调用 sender.send_image 等）
+        # 只处理文本消息
         if msg_type != "text":
             return ""
 
@@ -182,8 +195,8 @@ def wecom_callback():
         # 判定会话类型与回复对象
         reply_target, chat_type = resolve_reply_target(msg_tree, from_user)
 
-        # 群聊且未 @ 机器人 → 不回复，避免刷屏
-        if chat_type == "group" and not is_mentioned(content):
+        # 群聊且不符合回复策略 → 不回复
+        if chat_type == "group" and not should_reply_in_group(content):
             return ""
 
         # 去重：避免企微重试导致重复回复
@@ -199,7 +212,7 @@ def wecom_callback():
                     reply = engine.chat(content)
                 else:
                     reply = "（自动回复已关闭，这是测试消息）"
-                sender.send_markdown(reply_target, reply)
+                sender.send_text(reply_target, reply)
                 print(f"[回复] {chat_type} -> {reply_target}: {reply[:40]}...")
             except Exception as e:  # noqa: BLE001
                 print(f"[回复失败] {e}")
@@ -215,14 +228,20 @@ def wecom_callback():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return {"status": "ok", "auto_reply": AUTO_REPLY, "time": datetime.now().isoformat()}
+    return {
+        "status": "ok",
+        "auto_reply": AUTO_REPLY,
+        "group_reply_mode": GROUP_REPLY_MODE,
+        "time": datetime.now().isoformat(),
+    }
 
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("企业微信机器人身份自动回复服务 启动中...")
+    print("企业微信本人身份自动回复服务 启动中...")
     print(f"  自动回复开关: {AUTO_REPLY}")
-    print(f"  机器人名称: {BOT_NAME or '(未配置)'}")
+    print(f"  本人姓名: {MY_NAME or '(未配置)'}")
+    print(f"  群聊回复策略: {GROUP_REPLY_MODE}")
     print(f"  回调 URL: http://YOUR_SERVER_IP:8080/wecom/callback")
     print("=" * 60)
     app.run(host="0.0.0.0", port=8080, debug=True)
